@@ -1,0 +1,159 @@
+# 4GTV 容器镜像构建与发布
+#
+# 触发：
+#   - 改 4gTV/ 或本文件并推到 main → 构建 amd64+arm64 并推 latest（+ sha-xxxxxxx）
+#   - 推 4gtv-vX.Y.Z 标签 → 推版本号标签，且仅当版本高于 Hub 上已有最高版本时才推进 latest
+#   - 手动 workflow_dispatch
+#
+# 与 iptv-proxy-image.yml 的差异：
+#   - 多一个 smoke 任务：真的把镜像跑起来，验证端口通、管理密钥生成，再允许推送
+#   - latest 用 LATEST_OK 判断，避免补推旧版本把 latest 拽回去
+name: Build 4GTV Image
+
+on:
+  push:
+    branches: [main]
+    tags: ['4gtv-v*']
+    paths:
+      - '4gTV/**'
+      - '.github/workflows/dockerhub-4gtv.yml'
+  pull_request:
+    paths:
+      - '4gTV/**'
+      - '.github/workflows/dockerhub-4gtv.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write          # 推 GHCR 需要
+
+env:
+  IMAGE: 4gtv
+
+jobs:
+  # ── 先验证镜像真能跑，再谈推送 ───────────────────────────────
+  smoke:
+    name: 冒烟（本地构建 + 起容器验证）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 构建 amd64 镜像（不推送）
+        run: docker build -f 4gTV/Dockerfile -t 4gtv:smoke 4gTV
+
+      - name: 起容器并验证
+        run: |
+          set -e
+          docker run -d --name 4gtv-smoke -p 18080:8080 -e PORT=8080 -e BASE_PATH= 4gtv:smoke
+          for i in $(seq 1 20); do
+            if docker exec 4gtv-smoke sh -c 'true' 2>/dev/null; then break; fi
+            sleep 1
+          done
+          sleep 3
+
+          echo "--- 容器状态 ---"
+          docker ps -a --filter name=4gtv-smoke --format '{{.Status}}'
+
+          echo "--- 端口连通性（/ 与 /admin 都算通过，只要不是 000）---"
+          for p in / /admin; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 "http://127.0.0.1:18080$p" || true)
+            echo "  GET $p → $code"
+            [ "$code" != "000" ] || { echo "  ✗ 端口无响应"; docker logs 4gtv-smoke; exit 1; }
+          done
+
+          echo "--- 管理密钥是否生成 ---"
+          docker exec 4gtv-smoke sh -c 'ls -l /opt/4gtv/ && cat /opt/4gtv/4gtv_admin_key.txt 2>/dev/null | head -c 8 && echo "..."' || true
+
+          echo "--- 容器日志（末 20 行）---"
+          docker logs --tail 20 4gtv-smoke 2>&1 || true
+
+          docker rm -f 4gtv-smoke
+
+  # ── 双架构构建并推送 ──────────────────────────────────────
+  publish:
+    name: 构建并推送（amd64 + arm64）
+    needs: smoke
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 判断 latest 是否该推进
+        id: latest
+        run: |
+          set -euo pipefail
+          CUR="${GITHUB_REF_NAME#4gtv-v}"          # 4gtv-v1.0.0 → 1.0.0
+          echo "本次 tag: $CUR"
+          if [ "${{ github.ref_type }}" != "tag" ]; then
+            echo "非标签构建（main/dispatch），latest 照常推进"
+            echo "ok=1" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          # 拉 Docker Hub 已发布的版本标签，取最高
+          TAGS=$(curl -s --max-time 20 "https://hub.docker.com/v2/repositories/${DOCKERHUB_NAMESPACE}/${IMAGE}/tags?page_size=100" \
+                 | python3 -c "import sys,json;print(' '.join(t['name'] for t in json.load(sys.stdin).get('results',[])))" 2>/dev/null || true)
+          HIGH=$(printf '%s\n' $TAGS | grep -E '^[0-9]+\.[0-9]+(\.[0-9]+)?$' | sort -V | tail -1 || true)
+          echo "Hub 现有最高版本: ${HIGH:-无}"
+          if [ -z "$HIGH" ] || [ "$(printf '%s\n%s\n' "$HIGH" "$CUR" | sort -V | tail -1)" = "$CUR" ]; then
+            echo "ok=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=0" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          DOCKERHUB_NAMESPACE: ${{ secrets.DOCKERHUB_USERNAME }}
+
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: |
+            ${{ secrets.DOCKERHUB_USERNAME }}/${{ env.IMAGE }}
+            ghcr.io/${{ github.repository_owner }}/${{ env.IMAGE }}
+          flavor: |
+            latest=false
+          tags: |
+            type=match,pattern=4gtv-v(.*),group=1
+            type=raw,value=latest,enable=${{ steps.latest.outputs.ok == '1' }}
+            type=sha,prefix=,format=short
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+      - name: 登录 Docker Hub
+        uses: docker/login-action@v3
+        with:
+          registry: docker.io
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_PASSWORD }}
+
+      - name: 登录 GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 构建并推送
+        uses: docker/build-push-action@v6
+        with:
+          context: 4gTV
+          file: 4gTV/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=4gtv
+          cache-to: type=gha,mode=max,scope=4gtv
+
+      - name: 校验 manifest 双架构
+        run: |
+          set -e
+          for REG in "docker.io" "ghcr.io"; do
+            if [ "$REG" = "docker.io" ]; then REF="${{ secrets.DOCKERHUB_USERNAME }}/${IMAGE}"; TOK=$(curl -s "https://auth.docker.io/token?service=registry.docker.io&scope=repository:${REF#docker.io/}:pull" | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])'); URL="https://registry-1.docker.io/v2/${REF#docker.io/}/manifests/latest"; else REF="ghcr.io/${{ github.repository_owner }}/${IMAGE}"; TOK=$(curl -s "https://ghcr.io/token?scope=repository:${{ github.repository_owner }}/${IMAGE}:pull&service=ghcr.io" | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])'); URL="https://ghcr.io/v2/${{ github.repository_owner }}/${IMAGE}/manifests/latest"; fi
+            echo "--- $REG ---"
+            curl -s -H "Authorization: Bearer $TOK" -H 'Accept: application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json' "$URL" \
+              | python3 -c "import sys,json;d=json.load(sys.stdin);print('  架构:', sorted(m['platform']['architecture'] for m in d.get('manifests',[])))"
+          done

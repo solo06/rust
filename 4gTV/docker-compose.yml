@@ -1,0 +1,33 @@
+# 4GTV 容器部署示例
+#
+#   docker compose up -d
+#
+# 数据（管理密钥、频道数据、配置）都在命名卷 4gtv-data 里，重建容器不丢。
+# 装完访问 http://<主机IP>:8080/admin ，管理密钥在卷内 4gtv_admin_key.txt：
+#   docker compose exec 4gtv cat /opt/4gtv/4gtv_admin_key.txt
+services:
+  4gtv:
+    image: cynyy0126/4gtv:latest
+    container_name: 4gtv
+    restart: unless-stopped
+    ports:
+      # 左侧可随意改成宿主机端口，例如 "18080:8080"
+      - "8080:8080"
+    environment:
+      # 容器内监听端口，改了这里要同步改上面的映射右侧
+      - PORT=8080
+      # 隐藏路径：留空=关闭；填 /abc123 则所有接口变成 /abc123/...
+      - BASE_PATH=
+      - TZ=Asia/Shanghai
+    volumes:
+      - 4gtv-data:/opt/4gtv
+    # 容器内是 uid 1000，绑宿主机目录时记得 chown 1000:1000
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null --timeout=5 http://127.0.0.1:8080/ || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  4gtv-data:
