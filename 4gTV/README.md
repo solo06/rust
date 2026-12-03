@@ -29,6 +29,37 @@ bash <(curl -fsSL https://raw.githubusercontent.com/YanG-1989/rust/main/4gTV/4gt
 
 装完二进制不会覆盖已有配置和频道数据，**更新版本直接再跑一次选 `1`** 即可。
 
+## 🐳 容器部署（Docker）
+
+镜像：`cynyy0126/4gtv`（`linux/amd64` + `linux/arm64`）
+
+```bash
+docker run -d --name 4gtv \
+  --restart unless-stopped \
+  -p 8080:8080 \
+  -e PORT=8080 \
+  -e BASE_PATH= \
+  -v 4gtv-data:/opt/4gtv \
+  cynyy0126/4gtv:latest
+```
+
+或直接用仓库里的 `docker-compose.yml`：
+
+```bash
+docker compose up -d
+docker compose exec 4gtv cat /opt/4gtv/4gtv_admin_key.txt   # 取管理密钥
+```
+
+| 环境变量 | 默认 | 说明 |
+|---|---|---|
+| `PORT` | `8080` | 容器内监听端口；改了要同步改端口映射右侧 |
+| `BASE_PATH` | 空 | 隐藏路径；填 `/abc123` 则所有接口变 `/abc123/...`，留空=关闭 |
+
+- 数据（管理密钥、频道、配置）在卷 `/opt/4gtv`，**必须持久化**，否则重建容器密钥会变、面板旧链接失效
+- 容器内以 uid 1000 运行；改用宿主机目录挂载时先 `chown 1000:1000 <目录>`
+- 容器里没有 systemd，`4gtv.sh` 的 `install / uninstall / port / path` 不可用，改配置请用环境变量 + 重建容器
+- 首次启动会生成 `/opt/4gtv/4gtv_admin_key.txt`，面板地址为 `http://<IP>:8080/admin?key=<密钥>`
+
 ## 🎛️ 面板
 
 装完后脚本会打印地址，形如：
